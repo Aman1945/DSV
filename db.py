@@ -161,3 +161,27 @@ class GalleryEmbedding(Base):
 
 def init_db() -> None:
     Base.metadata.create_all(engine)
+
+
+def storage_bytes() -> int:
+    """DB ne kitni jagah li hai (bytes).
+
+    Postgres par pg_database_size, SQLite par file ka size. 0 = pata nahi
+    chala (query fail hui) — caller ko isse handle karna chahiye.
+    """
+    from sqlalchemy import text
+
+    try:
+        with engine.connect() as conn:
+            if DATABASE_URL.startswith("sqlite"):
+                row = conn.execute(
+                    text("SELECT page_count * page_size FROM pragma_page_count(), "
+                         "pragma_page_size()")
+                ).first()
+            else:
+                row = conn.execute(
+                    text("SELECT pg_database_size(current_database())")
+                ).first()
+            return int(row[0]) if row and row[0] is not None else 0
+    except Exception:
+        return 0

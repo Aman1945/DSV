@@ -31,10 +31,17 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 import embedder
-from db import GalleryEmbedding, ScanLog, SessionLocal, init_db
+import exporter
+from db import GalleryEmbedding, ScanLog, SessionLocal, init_db, storage_bytes
 
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))  # 8 MB
 STORE_SCAN_IMAGES = os.getenv("STORE_SCAN_IMAGES", "false").lower() == "true"
+
+# Neon free tier 0.5 GB deta hai. Is limit ke against percentage nikalte hain
+# taaki admin ko warning mil sake — plan badle to ye env se badal lein.
+DB_LIMIT_BYTES = int(os.getenv("DB_LIMIT_BYTES", str(512 * 1024 * 1024)))
+# Is percent ke baad app admin ko "purana data download karo" bolta hai.
+DB_WARN_PERCENT = float(os.getenv("DB_WARN_PERCENT", "78"))
 
 def _token_set(env_name: str) -> set:
     raw = os.getenv(env_name, "")
@@ -354,6 +361,132 @@ def list_scan_logs(
             for r in rows
         ],
     }
+
+
+def _admin_logs(
+    db: Session,
+    until: Optional[datetime],
+    limit: int,
+) -> List[ScanLog]:
+    stmt = select(ScanLog).order_by(ScanLog.scanned_at.asc()).limit(limit)
+    if until:
+        stmt = stmt.where(ScanLog.scanned_at <= until)
+    return list(db.execute(stmt).scalars().all())
+
+
+@app.get("/v1/admin/storage")
+def admin_storage(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+) -> dict:
+    """DB kitni bhar chuki hai. App isi se warning dikhata hai."""
+    used = storage_bytes()
+    scans = int(db.execute(select(func.count()).select_from(ScanLog)).scalar_one())
+    images = int(
+        db.execute(
+            select(func.count()).select_from(ScanLog).where(ScanLog.scan_image.isnot(None))
+        ).scalar_one()
+    )
+    oldest = db.execute(select(func.min(ScanLog.scanned_at))).scalar_one()
+    newest = db.execute(select(func.max(ScanLog.scanned_at))).scalar_one()
+
+    pct = (used / DB_LIMIT_BYTES * 100) if DB_LIMIT_BYTES else 0.0
+    return {
+        "db_used_bytes": used,
+        "db_limit_bytes": DB_LIMIT_BYTES,
+        "db_used_percent": round(pct, 2),
+        "warn_percent": DB_WARN_PERCENT,
+        "should_export": pct >= DB_WARN_PERCENT,
+        "scans": scans,
+        "images": images,
+        "oldest_scan": oldest.isoformat() if oldest else None,
+        "newest_scan": newest.isoformat() if newest else None,
+    }
+
+
+@app.get("/v1/admin/export/pdf")
+def export_pdf(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+    until: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=2000, ge=1, le=20000),
+    with_images: bool = Query(default=True),
+):
+    """Aam aadmi ke padhne layak report — kisne kya scan kiya, photo ke saath."""
+    logs = _admin_logs(db, until, limit)
+    if not logs:
+        raise HTTPException(status_code=404, detail="Is period mein koi scan nahi")
+
+    now = datetime.now(timezone.utc)
+    pdf = exporter.build_pdf(
+        logs, generated_at=now, until=until, include_images=with_images
+    )
+    name = f"sabre-scan-report-{now:%Y%m%d-%H%M}.pdf"
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@app.get("/v1/admin/export/sql")
+def export_sql(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+    until: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=5000, ge=1, le=50000),
+    with_images: bool = Query(default=True),
+):
+    """Technical export — local Postgres mein `psql -f` se daal sakte hain.
+    Dobara import karne par duplicate nahi bante."""
+    logs = _admin_logs(db, until, limit)
+    sql = exporter.build_sql(logs, include_images=with_images)
+    now = datetime.now(timezone.utc)
+    name = f"sabre-scan-logs-{now:%Y%m%d-%H%M}.sql"
+    return Response(
+        content=sql,
+        media_type="application/sql",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@app.post("/v1/admin/purge-images")
+def purge_images(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+    until: datetime = Query(...),
+    confirm: bool = Query(default=False),
+) -> dict:
+    """Purani scan IMAGES hata deta hai — record (kisne, kab, kya match) rehta
+    hai. Yahi jagah khali karta hai, kyunki 99% storage images hi leti hain.
+
+    `confirm=true` dena zaroori hai — galti se chalne se bachne ke liye.
+    """
+    if not confirm:
+        pending = int(
+            db.execute(
+                select(func.count()).select_from(ScanLog).where(
+                    ScanLog.scan_image.isnot(None), ScanLog.scanned_at <= until
+                )
+            ).scalar_one()
+        )
+        return {
+            "deleted": 0,
+            "would_delete": pending,
+            "detail": "confirm=true bhejein tab delete hoga",
+        }
+
+    rows = list(
+        db.execute(
+            select(ScanLog).where(
+                ScanLog.scan_image.isnot(None), ScanLog.scanned_at <= until
+            )
+        ).scalars().all()
+    )
+    for r in rows:
+        r.scan_image = None
+    db.commit()
+    return {"deleted": len(rows), "until": until.isoformat()}
 
 
 @app.get("/v1/scan-logs/summary")
