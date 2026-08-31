@@ -65,6 +65,18 @@ def _force_ipv4(url: str) -> str:
         ipv4 = infos[0][4][0]
         params = dict(parse_qsl(parsed.query))
         params["hostaddr"] = ipv4
+
+        # Neon SNI dekh kar decide karta hai ki request kis endpoint par jaani
+        # hai. SNI kisi wajah se na pahunche to Neon "password authentication
+        # failed" jaisa error deta hai — jo bhramit karta hai, kyunki password
+        # sahi hota hai. Isliye endpoint id explicitly bhi bhej dete hain.
+        host = parsed.hostname or ""
+        if host.endswith(".neon.tech") and "options" not in params:
+            endpoint = host.split(".", 1)[0]          # ep-xxxx-pooler / ep-xxxx
+            endpoint = endpoint.removesuffix("-pooler")
+            if endpoint.startswith("ep-"):
+                params["options"] = f"endpoint={endpoint}"
+
         return urlunparse(parsed._replace(query=urlencode(params)))
     except (socket.gaierror, ValueError):
         # DNS fail ya galat URL — waise hi chhod do, asli error connect par

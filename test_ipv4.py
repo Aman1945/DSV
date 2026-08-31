@@ -45,5 +45,16 @@ check("bad host par no crash", db._force_ipv4(bad) == bad)
 already = f"postgresql+psycopg://u:p@{HOST}/db?hostaddr=1.2.3.4"
 check("existing hostaddr respected", "1.2.3.4" in db._force_ipv4(already))
 
+
+# 6. Neon host par endpoint option lagna chahiye (SNI fail-safe)
+out2 = db._force_ipv4(f"postgresql+psycopg://u:p@{HOST}/neondb?sslmode=require")
+q2 = dict(parse_qsl(urlparse(out2).query))
+check("neon endpoint option laga", q2.get("options") == "endpoint=ep-autumn-tooth-b3r9dbn6", str(q2))
+
+# 7. non-Neon host par options nahi lagna chahiye
+out3 = db._force_ipv4("postgresql+psycopg://u:p@localhost/db")
+q3 = dict(parse_qsl(urlparse(out3).query))
+check("non-neon par options nahi", "options" not in q3, str(q3))
+
 print("\nRESULT:", "ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
