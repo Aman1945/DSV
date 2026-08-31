@@ -9,6 +9,10 @@ services:
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      # Pinned versions Python 3.10+ maangti hain — version yahin fix kar dete
+      # hain, warna Render ka default badalne par build toot sakta hai.
+      - key: PYTHON_VERSION
+        value: "3.11.9"
       # ONNX model abhi nahi daala, isliye warm-up skip.
       - key: SKIP_WARMUP
         value: "true"
