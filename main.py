@@ -16,6 +16,7 @@ Auth: har request mein `Authorization: Bearer <token>` chahiye.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 from contextlib import asynccontextmanager
@@ -24,6 +25,7 @@ from typing import List, Optional
 
 import numpy as np
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -219,6 +221,9 @@ class ScanLogIn(BaseModel):
     match_tier: Optional[str] = None
     app_version: Optional[str] = None
     notes: Optional[str] = None
+    # Scan ka chhota thumbnail (base64 JPEG). Sirf tab store hota hai jab
+    # STORE_SCAN_IMAGES=true ho — warna chup-chaap ignore ho jaata hai.
+    scan_image_b64: Optional[str] = None
 
 
 @app.post("/v1/scan-logs")
@@ -261,6 +266,7 @@ def create_scan_logs(
                 match_tier=log.match_tier,
                 app_version=log.app_version,
                 notes=log.notes,
+                scan_image=_decode_image(log.scan_image_b64),
             )
         )
         existing.add(log.client_log_id)  # same batch mein duplicate ho to
@@ -268,6 +274,34 @@ def create_scan_logs(
 
     db.commit()
     return {"accepted": accepted, "duplicates": len(logs) - accepted}
+
+
+def _decode_image(b64: Optional[str]) -> Optional[bytes]:
+    """base64 → bytes. STORE_SCAN_IMAGES off ho to kuch store nahi karte."""
+    if not STORE_SCAN_IMAGES or not b64:
+        return None
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    # Thumbnail hi expect karte hain. Bada aaya to chhod dete hain, warna
+    # 0.5 GB ka DB jaldi bhar jayega.
+    if len(data) > 400_000:
+        return None
+    return data
+
+
+@app.get("/v1/scan-logs/{log_id}/image")
+def scan_log_image(
+    log_id: int,
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+):
+    """Scan ka thumbnail. Admin token chahiye — ye biometric image hai."""
+    row = db.get(ScanLog, log_id)
+    if row is None or not row.scan_image:
+        raise HTTPException(status_code=404, detail="No image for this log")
+    return Response(content=row.scan_image, media_type="image/jpeg")
 
 
 @app.get("/v1/scan-logs")
@@ -315,6 +349,7 @@ def list_scan_logs(
                 "match_percent": r.match_percent,
                 "match_tier": r.match_tier,
                 "app_version": r.app_version,
+                "has_image": r.scan_image is not None,
             }
             for r in rows
         ],

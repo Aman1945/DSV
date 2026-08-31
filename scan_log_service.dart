@@ -19,8 +19,9 @@ class ScanLogService {
   static final ScanLogService instance = ScanLogService._();
 
   // ── Config ── apne server ka URL aur is device ka token daalein.
-  static const String baseUrl = 'https://sabre.example.com';
-  static const String deviceToken = 'dev_phone1_CHANGE_ME';
+  static const String baseUrl = 'https://dsv-41tx.onrender.com';
+  static const String deviceToken =
+      'dev_phone1_NAJlpTl3gRs3R8fLhnpYPC11MAlHGmJx';
   static const String appVersion = '1.0.0';
 
   static const _uuid = Uuid();
