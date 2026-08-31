@@ -83,6 +83,18 @@ def get_db():
         db.close()
 
 
+@app.get("/")
+def root() -> dict:
+    """Root par kuch na hone se browser 404 dikhata tha — confusing lagta hai.
+    Ye sirf ek pointer hai; koi data ya secret expose nahi karta."""
+    return {
+        "service": "SABRE Server",
+        "status": "running",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health")
 def health() -> dict:
     return {"ok": True, "store_scan_images": STORE_SCAN_IMAGES}
