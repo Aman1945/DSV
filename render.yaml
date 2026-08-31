@@ -1,0 +1,23 @@
+# Render Blueprint — repo connect karne par ye settings khud utha leta hai.
+services:
+  - type: web
+    name: sabre-server
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # Render $PORT deta hai — usi par bind karna zaroori hai.
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      # ONNX model abhi nahi daala, isliye warm-up skip.
+      - key: SKIP_WARMUP
+        value: "true"
+      # Ye teen Render dashboard mein khud bharein (sync: false = prompt karega)
+      - key: DATABASE_URL
+        sync: false
+      - key: DEVICE_TOKENS
+        sync: false
+      - key: ADMIN_TOKENS
+        sync: false
+      - key: STORE_SCAN_IMAGES
+        value: "false"

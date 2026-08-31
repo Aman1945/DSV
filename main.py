@@ -1,0 +1,343 @@
+"""SABRE server — face embedding + search + scan audit log.
+
+Endpoints
+  GET  /health                 — liveness
+  POST /v1/embed               — image (multipart) → embedding
+  POST /v1/search              — embedding → top-k gallery matches
+  POST /v1/gallery/upsert      — gallery embedding add/update (admin token)
+  POST /v1/scan-logs           — scan logs ka batch upload (offline queue se)
+  GET  /v1/scan-logs           — logs padho, user/device/date se filter
+  GET  /v1/scan-logs/summary   — user-wise ginti
+
+Auth: har request mein `Authorization: Bearer <token>` chahiye.
+  DEVICE_TOKENS  — phone apps ke tokens (log likhna, embed, search)
+  ADMIN_TOKENS   — logs padhna + gallery likhna
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import List, Optional
+
+import numpy as np
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+import embedder
+from db import GalleryEmbedding, ScanLog, SessionLocal, init_db
+
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))  # 8 MB
+STORE_SCAN_IMAGES = os.getenv("STORE_SCAN_IMAGES", "false").lower() == "true"
+
+def _token_set(env_name: str) -> set:
+    raw = os.getenv(env_name, "")
+    return {t.strip() for t in raw.split(",") if t.strip()}
+
+DEVICE_TOKENS = _token_set("DEVICE_TOKENS")
+ADMIN_TOKENS = _token_set("ADMIN_TOKENS")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # Tables banao aur model warm karo — pehli request slow na ho.
+    init_db()
+    if os.getenv("SKIP_WARMUP", "false").lower() != "true":
+        embedder.warm_up()
+    yield
+
+
+app = FastAPI(title="SABRE Server", version="1.0.0", lifespan=lifespan)
+
+
+# ──────────────────────────── auth ────────────────────────────
+def _bearer(authorization: Optional[str]) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    return authorization[7:].strip()
+
+
+def device_auth(authorization: Optional[str] = Header(default=None)) -> str:
+    token = _bearer(authorization)
+    # Admin token bhi device endpoints par chal jaata hai (testing ke liye).
+    if token not in DEVICE_TOKENS and token not in ADMIN_TOKENS:
+        raise HTTPException(status_code=403, detail="Invalid token")
+    return token
+
+
+def admin_auth(authorization: Optional[str] = Header(default=None)) -> str:
+    token = _bearer(authorization)
+    if token not in ADMIN_TOKENS:
+        raise HTTPException(status_code=403, detail="Admin token required")
+    return token
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"ok": True, "store_scan_images": STORE_SCAN_IMAGES}
+
+
+# ──────────────────────────── embed ────────────────────────────
+@app.post("/v1/embed")
+async def embed_image(
+    image: UploadFile = File(...),
+    _: str = Depends(device_auth),
+) -> dict:
+    data = await image.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty image")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large")
+    try:
+        vec = embedder.embed(data)
+    except Exception as exc:  # decode / inference failure
+        raise HTTPException(status_code=422, detail=f"Could not process image: {exc}")
+    return {
+        "embedding": vec.tolist(),
+        "dim": int(vec.shape[0]),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+# ──────────────────────────── search ────────────────────────────
+class SearchRequest(BaseModel):
+    embedding: List[float]
+    top_k: int = Field(default=5, ge=1, le=50)
+
+
+@app.post("/v1/search")
+def search(
+    req: SearchRequest,
+    db: Session = Depends(get_db),
+    _: str = Depends(device_auth),
+) -> dict:
+    query = embedder.l2_normalize(np.asarray(req.embedding, dtype=np.float32))
+
+    rows = db.execute(
+        select(GalleryEmbedding.photo_id, GalleryEmbedding.title, GalleryEmbedding.embedding)
+    ).all()
+    if not rows:
+        return {"matches": [], "gallery_size": 0}
+
+    ids = [r[0] for r in rows]
+    titles = [r[1] for r in rows]
+    matrix = np.stack([np.frombuffer(r[2], dtype=np.float32) for r in rows])
+
+    if matrix.shape[1] != query.shape[0]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Dim mismatch: gallery={matrix.shape[1]} query={query.shape[0]}",
+        )
+
+    scores = embedder.cosine_scores(query, matrix)
+    order = np.argsort(-scores)[: req.top_k]
+
+    return {
+        "gallery_size": len(ids),
+        "matches": [
+            {
+                "photo_id": ids[i],
+                "title": titles[i],
+                "cosine": round(float(scores[i]), 6),
+                "percent": round(embedder.percent_from_cosine(float(scores[i])), 2),
+            }
+            for i in order
+        ],
+    }
+
+
+# ──────────────────────────── gallery ────────────────────────────
+class GalleryItem(BaseModel):
+    photo_id: str
+    title: str = ""
+    embedding: List[float]
+
+
+@app.post("/v1/gallery/upsert")
+def gallery_upsert(
+    items: List[GalleryItem],
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+) -> dict:
+    for item in items:
+        vec = embedder.l2_normalize(np.asarray(item.embedding, dtype=np.float32))
+        existing = db.get(GalleryEmbedding, item.photo_id)
+        now = datetime.now(timezone.utc)
+        if existing is None:
+            db.add(
+                GalleryEmbedding(
+                    photo_id=item.photo_id,
+                    title=item.title,
+                    embedding=vec.tobytes(),
+                    updated_at=now,
+                )
+            )
+        else:
+            existing.title = item.title
+            existing.embedding = vec.tobytes()
+            existing.updated_at = now
+    db.commit()
+    total = db.execute(select(func.count()).select_from(GalleryEmbedding)).scalar_one()
+    return {"upserted": len(items), "gallery_size": int(total)}
+
+
+# ──────────────────────────── scan logs ────────────────────────────
+class ScanLogIn(BaseModel):
+    client_log_id: str                  # device ka UUID — retry-safe
+    device_id: str
+    operator_email: str
+    operator_role: str
+    scanned_at: datetime
+    faces_detected: int = 0
+    scan_image_sha256: Optional[str] = None
+    matched_photo_id: Optional[str] = None
+    matched_title: Optional[str] = None
+    match_percent: Optional[float] = None
+    match_tier: Optional[str] = None
+    app_version: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@app.post("/v1/scan-logs")
+def create_scan_logs(
+    logs: List[ScanLogIn],
+    db: Session = Depends(get_db),
+    _: str = Depends(device_auth),
+) -> dict:
+    """Batch insert. Jo client_log_id pehle se hai use chhod deta hai, isliye
+    offline queue bina dar ke retry kar sakti hai."""
+    if not logs:
+        return {"accepted": 0, "duplicates": 0}
+
+    incoming = {log.client_log_id for log in logs}
+    existing = set(
+        db.execute(
+            select(ScanLog.client_log_id).where(ScanLog.client_log_id.in_(incoming))
+        )
+        .scalars()
+        .all()
+    )
+
+    accepted = 0
+    for log in logs:
+        if log.client_log_id in existing:
+            continue
+        db.add(
+            ScanLog(
+                client_log_id=log.client_log_id,
+                device_id=log.device_id,
+                operator_email=log.operator_email.strip().lower(),
+                operator_role=log.operator_role,
+                scanned_at=log.scanned_at,
+                received_at=datetime.now(timezone.utc),
+                faces_detected=log.faces_detected,
+                scan_image_sha256=log.scan_image_sha256,
+                matched_photo_id=log.matched_photo_id,
+                matched_title=log.matched_title,
+                match_percent=log.match_percent,
+                match_tier=log.match_tier,
+                app_version=log.app_version,
+                notes=log.notes,
+            )
+        )
+        existing.add(log.client_log_id)  # same batch mein duplicate ho to
+        accepted += 1
+
+    db.commit()
+    return {"accepted": accepted, "duplicates": len(logs) - accepted}
+
+
+@app.get("/v1/scan-logs")
+def list_scan_logs(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+    operator_email: Optional[str] = Query(default=None),
+    device_id: Optional[str] = Query(default=None),
+    matched_photo_id: Optional[str] = Query(default=None),
+    since: Optional[datetime] = Query(default=None),
+    until: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    stmt = select(ScanLog)
+    if operator_email:
+        stmt = stmt.where(ScanLog.operator_email == operator_email.strip().lower())
+    if device_id:
+        stmt = stmt.where(ScanLog.device_id == device_id)
+    if matched_photo_id:
+        stmt = stmt.where(ScanLog.matched_photo_id == matched_photo_id)
+    if since:
+        stmt = stmt.where(ScanLog.scanned_at >= since)
+    if until:
+        stmt = stmt.where(ScanLog.scanned_at <= until)
+
+    stmt = stmt.order_by(ScanLog.scanned_at.desc()).limit(limit).offset(offset)
+    rows = db.execute(stmt).scalars().all()
+
+    return {
+        "count": len(rows),
+        "logs": [
+            {
+                "id": r.id,
+                "client_log_id": r.client_log_id,
+                "device_id": r.device_id,
+                "operator_email": r.operator_email,
+                "operator_role": r.operator_role,
+                "scanned_at": r.scanned_at.isoformat() if r.scanned_at else None,
+                "received_at": r.received_at.isoformat() if r.received_at else None,
+                "faces_detected": r.faces_detected,
+                "scan_image_sha256": r.scan_image_sha256,
+                "matched_photo_id": r.matched_photo_id,
+                "matched_title": r.matched_title,
+                "match_percent": r.match_percent,
+                "match_tier": r.match_tier,
+                "app_version": r.app_version,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/v1/scan-logs/summary")
+def scan_log_summary(
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+    since: Optional[datetime] = Query(default=None),
+) -> dict:
+    """User-wise ginti — kisne kitne scan kiye, kitne match nikle."""
+    matched = func.count(ScanLog.matched_photo_id)
+    stmt = select(
+        ScanLog.operator_email,
+        ScanLog.operator_role,
+        func.count(ScanLog.id).label("scans"),
+        matched.label("matches"),
+        func.max(ScanLog.scanned_at).label("last_scan"),
+    ).group_by(ScanLog.operator_email, ScanLog.operator_role)
+
+    if since:
+        stmt = stmt.where(ScanLog.scanned_at >= since)
+
+    rows = db.execute(stmt.order_by(func.count(ScanLog.id).desc())).all()
+    return {
+        "users": [
+            {
+                "operator_email": r[0],
+                "operator_role": r[1],
+                "scans": int(r[2]),
+                "matches": int(r[3]),
+                "last_scan": r[4].isoformat() if r[4] else None,
+            }
+            for r in rows
+        ]
+    }

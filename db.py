@@ -1,0 +1,117 @@
+"""Database models for the SABRE server.
+
+Do table groups:
+  * scan_logs  — har face scan ka audit record (kisne kiya, kiska match nikla)
+  * gallery_embeddings — server-side face search ke liye embeddings
+
+Default DB PostgreSQL hai (same VM par chalta hai). Chhote setup ke liye
+DATABASE_URL ko sqlite:///sabre.db kar dene se bhi chal jaayega.
+"""
+
+from datetime import datetime, timezone
+import os
+
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    create_engine,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///sabre.db")
+
+# Neon / Render / Heroku plain "postgresql://" ya "postgres://" dete hain, par
+# SQLAlchemy ko driver chahiye. Isliye khud hi normalize kar dete hain — aap
+# connection string bina badle paste kar sakte hain.
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
+# SQLite ko multi-thread ke liye alag flag chahiye; Postgres ko nahi.
+_connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=_connect_args)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+Base = declarative_base()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class ScanLog(Base):
+    """Ek row = ek face scan.
+
+    Privacy note: default mein scan ki hui image STORE NAHI hoti — sirf uska
+    SHA-256 hash rakha jaata hai (`scan_image_sha256`). Isse ye prove kiya ja
+    sakta hai ki kaunsi image scan hui thi, bina biometric image server par
+    rakhe. Image bhi rakhni ho to STORE_SCAN_IMAGES=true karein (soch kar).
+    """
+
+    __tablename__ = "scan_logs"
+
+    # SQLite sirf INTEGER PRIMARY KEY ko autoincrement karta hai, isliye variant.
+    # Postgres par ye BIGSERIAL hi rahega.
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+
+    # Device se aaya UUID. UNIQUE hai, isliye offline queue safely retry kar
+    # sakti hai — same log dobara bheja to duplicate row nahi banegi.
+    client_log_id = Column(String(64), unique=True, nullable=False)
+
+    # KISNE scan kiya
+    device_id = Column(String(128), nullable=False)
+    operator_email = Column(String(190), nullable=False)
+    operator_role = Column(String(32), nullable=False)
+
+    # KAB
+    scanned_at = Column(DateTime(timezone=True), nullable=False)  # device ka time
+    received_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+
+    # KYA scan hua
+    faces_detected = Column(Integer, nullable=False, default=0)
+    scan_image_sha256 = Column(String(64), nullable=True)
+    scan_image = Column(LargeBinary, nullable=True)  # sirf opt-in par bharti hai
+
+    # KISKE saath match hua (null = koi match nahi)
+    matched_photo_id = Column(String(64), nullable=True)
+    matched_title = Column(Text, nullable=True)
+    match_percent = Column(Float, nullable=True)
+    match_tier = Column(String(32), nullable=True)
+
+    app_version = Column(String(32), nullable=True)
+    notes = Column(Text, nullable=True)
+
+
+# User-wise aur device-wise history nikalne ke liye — inke bina bade table par
+# query slow ho jaayegi.
+Index("ix_scan_logs_operator_time", ScanLog.operator_email, ScanLog.scanned_at.desc())
+Index("ix_scan_logs_device_time", ScanLog.device_id, ScanLog.scanned_at.desc())
+Index("ix_scan_logs_matched", ScanLog.matched_photo_id)
+
+
+class GalleryEmbedding(Base):
+    """Server-side face gallery — /v1/search isi par chalta hai."""
+
+    __tablename__ = "gallery_embeddings"
+
+    photo_id = Column(String(64), primary_key=True)
+    title = Column(Text, nullable=False, default="")
+    # 512 float32 = 2048 bytes. Raw bytes hi rakhte hain — parsing tez hai.
+    embedding = Column(LargeBinary, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+def init_db() -> None:
+    Base.metadata.create_all(engine)
