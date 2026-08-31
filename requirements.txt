@@ -8,3 +8,5 @@ onnxruntime==1.20.1
 python-multipart==0.0.20
 psycopg[binary]==3.2.3
 fpdf2==2.8.2
+# storage_client.py Supabase Storage ke REST API ke liye httpx use karta hai
+httpx==0.28.1
