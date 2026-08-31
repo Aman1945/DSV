@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -157,6 +158,51 @@ class GalleryEmbedding(Base):
     # 512 float32 = 2048 bytes. Raw bytes hi rakhte hain — parsing tez hai.
     embedding = Column(LargeBinary, nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+class Photo(Base):
+    """Gallery ka ek profile — sabhi devices par sync hota hai.
+
+    Image files Supabase Storage mein hain (`display_path` / `thumb_path`),
+    yahan sirf metadata + embedding. Isse Neon ka 0.5 GB logs ke liye bacha
+    rehta hai.
+
+    `deleted` par dhyan dein: row delete NAHI karte, flag lagate hain. Warna
+    jo device offline tha use pata hi nahi chalega ki photo hataayi gayi thi —
+    wo apni local copy rakhe rahega. Ye "tombstone" pattern hai.
+    """
+
+    __tablename__ = "photos"
+
+    id = Column(String(64), primary_key=True)          # app ka photo id
+    title = Column(Text, nullable=False, default="")
+    description = Column(Text, nullable=False, default="")
+
+    # Searchable metadata. NOTE: Aadhaar / phone / address jaan-boojh kar
+    # yahan NAHI hain — wo phone par hi rehte hain (DPDP exposure kam rakhne
+    # ke liye). Sirf wahi fields jo pehchan ke liye zaroori hain.
+    source = Column(Text, nullable=True)
+    location = Column(Text, nullable=True)
+    date_taken = Column(Text, nullable=True)
+    camera = Column(Text, nullable=True)
+
+    display_path = Column(Text, nullable=True)
+    thumb_path = Column(Text, nullable=True)
+    image_sha256 = Column(String(64), nullable=True)
+
+    # 512 float32 = 2048 bytes. Isse device ko photo download kiye bina hi
+    # matching ke liye vector mil jaata hai.
+    embedding = Column(LargeBinary, nullable=True)
+
+    uploaded_by = Column(String(190), nullable=True)
+    deleted = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+# Delta sync ka dil: "mere last sync ke baad kya badla?" — iske bina har device
+# poori gallery dobara maangega.
+Index("ix_photos_updated", Photo.updated_at)
 
 
 def init_db() -> None:

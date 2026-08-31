@@ -32,7 +32,15 @@ from sqlalchemy.orm import Session
 
 import embedder
 import exporter
-from db import GalleryEmbedding, ScanLog, SessionLocal, init_db, storage_bytes
+import storage_client
+from db import (
+    GalleryEmbedding,
+    Photo,
+    ScanLog,
+    SessionLocal,
+    init_db,
+    storage_bytes,
+)
 
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))  # 8 MB
 STORE_SCAN_IMAGES = os.getenv("STORE_SCAN_IMAGES", "false").lower() == "true"
@@ -283,6 +291,17 @@ def create_scan_logs(
     return {"accepted": accepted, "duplicates": len(logs) - accepted}
 
 
+def _decode_b64(b64: Optional[str], *, max_bytes: int) -> Optional[bytes]:
+    """base64 → bytes, size cap ke saath. Kharab input par None."""
+    if not b64:
+        return None
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return data if len(data) <= max_bytes else None
+
+
 def _decode_image(b64: Optional[str]) -> Optional[bytes]:
     """base64 → bytes. STORE_SCAN_IMAGES off ho to kuch store nahi karte."""
     if not STORE_SCAN_IMAGES or not b64:
@@ -487,6 +506,196 @@ def purge_images(
         r.scan_image = None
     db.commit()
     return {"deleted": len(rows), "until": until.isoformat()}
+
+
+# ──────────────────────── gallery photos (sync) ────────────────────────
+#
+# Admin ek phone par photo add karta hai → server par jaati hai → baaki sab
+# phones "since" query se utha lete hain. Har phone apni local copy rakhta hai,
+# isliye offline chalta rehta hai.
+
+
+class PhotoIn(BaseModel):
+    id: str
+    title: str = ""
+    description: str = ""
+    source: Optional[str] = None
+    location: Optional[str] = None
+    date_taken: Optional[str] = None
+    camera: Optional[str] = None
+    uploaded_by: Optional[str] = None
+    embedding: Optional[List[float]] = None
+    # Do size: display (full-screen) aur thumb (grid). Dono base64 JPEG.
+    display_b64: Optional[str] = None
+    thumb_b64: Optional[str] = None
+
+
+def _photo_out(p: Photo) -> dict:
+    return {
+        "id": p.id,
+        "title": p.title,
+        "description": p.description,
+        "source": p.source,
+        "location": p.location,
+        "date_taken": p.date_taken,
+        "camera": p.camera,
+        "uploaded_by": p.uploaded_by,
+        "image_sha256": p.image_sha256,
+        "has_display": bool(p.display_path),
+        "has_thumb": bool(p.thumb_path),
+        "embedding": (
+            np.frombuffer(p.embedding, dtype=np.float32).tolist()
+            if p.embedding
+            else None
+        ),
+        "deleted": p.deleted,
+        "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+    }
+
+
+@app.post("/v1/photos")
+def upsert_photo(
+    item: PhotoIn,
+    db: Session = Depends(get_db),
+    _: str = Depends(device_auth),
+) -> dict:
+    """Photo add/update. Admin app isse call karta hai."""
+    if not storage_client.is_configured() and (item.display_b64 or item.thumb_b64):
+        raise HTTPException(
+            status_code=503,
+            detail="Storage configured nahi hai (SUPABASE_URL / SERVICE_KEY)",
+        )
+
+    now = datetime.now(timezone.utc)
+    row = db.get(Photo, item.id)
+    if row is None:
+        row = Photo(id=item.id, created_at=now)
+        db.add(row)
+
+    row.title = item.title
+    row.description = item.description
+    row.source = item.source
+    row.location = item.location
+    row.date_taken = item.date_taken
+    row.camera = item.camera
+    row.uploaded_by = item.uploaded_by
+    row.deleted = False           # dobara upload = wapas zinda
+    row.updated_at = now
+
+    if item.embedding:
+        vec = embedder.l2_normalize(np.asarray(item.embedding, dtype=np.float32))
+        row.embedding = vec.tobytes()
+
+    try:
+        if item.display_b64:
+            data = _decode_b64(item.display_b64, max_bytes=1_500_000)
+            if data:
+                row.display_path = storage_client.upload(
+                    storage_client.display_path(item.id), data
+                )
+                row.image_sha256 = hashlib.sha256(data).hexdigest()
+        if item.thumb_b64:
+            data = _decode_b64(item.thumb_b64, max_bytes=300_000)
+            if data:
+                row.thumb_path = storage_client.upload(
+                    storage_client.thumb_path(item.id), data
+                )
+    except storage_client.StorageError as exc:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    db.commit()
+    return _photo_out(row)
+
+
+@app.get("/v1/photos")
+def list_photos(
+    db: Session = Depends(get_db),
+    _: str = Depends(device_auth),
+    since: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=2000),
+    with_embeddings: bool = Query(default=True),
+) -> dict:
+    """Delta sync. `since` do to sirf badle hue photos aayenge (deleted bhi,
+    taaki device apni local copy hata sake)."""
+    stmt = select(Photo).order_by(Photo.updated_at.asc()).limit(limit)
+    if since:
+        stmt = stmt.where(Photo.updated_at > since)
+    rows = list(db.execute(stmt).scalars().all())
+
+    out = []
+    for r in rows:
+        d = _photo_out(r)
+        if not with_embeddings:
+            d.pop("embedding", None)
+        out.append(d)
+
+    newest = max((r.updated_at for r in rows if r.updated_at), default=None)
+    return {
+        "count": len(out),
+        "photos": out,
+        # Device isse apna next `since` set karta hai. Server ka time use karte
+        # hain, device ka nahi — clock alag ho to sync mein chhed reh jaata hai.
+        "sync_cursor": (newest or since or datetime.now(timezone.utc)).isoformat(),
+    }
+
+
+@app.get("/v1/photos/{photo_id}/image")
+def photo_image(
+    photo_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(device_auth),
+    variant: str = Query(default="thumb", pattern="^(thumb|display)$"),
+):
+    """Photo ka thumb ya display. Server proxy karta hai — bucket private hai."""
+    row = db.get(Photo, photo_id)
+    if row is None or row.deleted:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    path = row.thumb_path if variant == "thumb" else row.display_path
+    if not path:
+        raise HTTPException(status_code=404, detail=f"No {variant} for this photo")
+
+    try:
+        data = storage_client.download(path)
+    except storage_client.StorageError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.delete("/v1/photos/{photo_id}")
+def delete_photo(
+    photo_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(admin_auth),
+) -> dict:
+    """Soft delete + storage se files hataana.
+
+    Row rakhte hain (deleted=true) taaki offline devices ko bhi pata chale ki
+    photo hataayi gayi thi. Files delete kar dete hain, kyunki wahi jagah leti
+    hain.
+    """
+    row = db.get(Photo, photo_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    if storage_client.is_configured():
+        for path in (row.display_path, row.thumb_path):
+            if path:
+                storage_client.delete(path)
+
+    row.display_path = None
+    row.thumb_path = None
+    row.embedding = None
+    row.deleted = True
+    row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"deleted": photo_id}
 
 
 @app.get("/v1/scan-logs/summary")
