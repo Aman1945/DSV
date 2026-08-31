@@ -10,6 +10,8 @@ DATABASE_URL ko sqlite:///sabre.db kar dene se bhi chal jaayega.
 
 from datetime import datetime, timezone
 import os
+import socket
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy import (
     BigInteger,
@@ -34,6 +36,44 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
+
+def _force_ipv4(url: str) -> str:
+    """Host ka IPv4 resolve karke `hostaddr` set kar deta hai.
+
+    Kyun: Render (aur kai hosts) ke paas IPv6 outbound nahi hota, par Neon ka
+    hostname A aur AAAA dono deta hai. libpq AAAA pehle try karta hai aur
+    "Network is unreachable" de kar mar jaata hai.
+
+    `host` ko chhedte nahi — sirf `hostaddr` add karte hain. Isse TCP connection
+    IPv4 par jaata hai, par SNI aur TLS verification hostname se hi hote hain,
+    jo Neon ke SNI-based routing ke liye zaroori hai.
+
+    A record na mile to URL waisa hi chhod dete hain.
+    """
+    if "+psycopg" not in url:
+        return url
+    try:
+        parsed = urlparse(url)
+        if not parsed.hostname or "hostaddr" in parsed.query:
+            return url
+        infos = socket.getaddrinfo(
+            parsed.hostname, parsed.port or 5432, socket.AF_INET, socket.SOCK_STREAM
+        )
+        if not infos:
+            return url
+        ipv4 = infos[0][4][0]
+        params = dict(parse_qsl(parsed.query))
+        params["hostaddr"] = ipv4
+        return urlunparse(parsed._replace(query=urlencode(params)))
+    except (socket.gaierror, ValueError):
+        # DNS fail ya galat URL — waise hi chhod do, asli error connect par
+        # zyada saaf dikhega.
+        return url
+
+
+if os.getenv("FORCE_IPV4", "true").lower() == "true":
+    DATABASE_URL = _force_ipv4(DATABASE_URL)
 
 # SQLite ko multi-thread ke liye alag flag chahiye; Postgres ko nahi.
 _connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
